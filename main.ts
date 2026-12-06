@@ -2152,17 +2152,43 @@ function main(): void {
   const tables = buildTables();
   const engine = new SearchEngine(tables);
 
+  // 1 問の読み込み・探索・出力の失敗が他の問の出力を巻き込まないよう、問ごとに例外を隔離する
+  // （正常時の探索順・ノード消費・出力バイトは従来と同一）
+  let failures = 0;
+  const reportFailure = (id: string, what: string, err: unknown): void => {
+    failures++;
+    process.stderr.write(`[${id}] ${what}: ${err instanceof Error ? err.message : String(err)}\n`);
+  };
+  const runSliceSafe = (st: CubeSearchState, addNodes: number): void => {
+    try {
+      engine.runSlice(st, addNodes);
+    } catch (err) {
+      st.done = true;
+      reportFailure(st.id, 'search aborted', err);
+    }
+  };
+
   const ids = readdirSync(inputDir).sort();
-  const states: CubeSearchState[] = ids.map((id) => {
-    const facelets = readFileSync(join(inputDir, id, 'cube.txt'), 'utf8');
-    return createCubeSearchState(id, parseFaceletString(facelets));
-  });
+  const states: CubeSearchState[] = [];
+  for (const id of ids) {
+    let facelets: string;
+    try {
+      facelets = readFileSync(join(inputDir, id, 'cube.txt'), 'utf8');
+    } catch {
+      continue; // cube.txt を持たない項目（インスタンス以外）は対象外
+    }
+    try {
+      states.push(createCubeSearchState(id, parseFaceletString(facelets)));
+    } catch (err) {
+      reportFailure(id, 'invalid cube.txt', err);
+    }
+  }
 
   // 1. 初期フェーズ: すべてのキューブに均等初期予算を割り当てて確実な解を確保
   let totalSpent = 0;
   for (const st of states) {
     const before = st.spentNodes;
-    engine.runSlice(st, INITIAL_NODES_PER_CUBE);
+    runSliceSafe(st, INITIAL_NODES_PER_CUBE);
     totalSpent += st.spentNodes - before;
   }
 
@@ -2189,21 +2215,26 @@ function main(): void {
     const remain = TOTAL_NODE_BUDGET - totalSpent;
     const grant = remain < SLICE_NODES ? remain : SLICE_NODES;
     const before = st.spentNodes;
-    engine.runSlice(st, grant);
+    runSliceSafe(st, grant);
     const used = st.spentNodes - before;
     totalSpent += used;
     if (used === 0) st.done = true;
   }
 
-  // 3. 出力と最終自己検証
+  // 3. 出力と最終自己検証（検証に通らない問は書かずに残りの問の出力を続ける）
   for (const st of states) {
-    if (st.bestMoves === null || !verifySolution(st.initial, st.bestMoves)) {
-      throw new Error(`Invalid or missing solution for ${st.id}`);
+    try {
+      if (st.bestMoves === null || !verifySolution(st.initial, st.bestMoves)) {
+        throw new Error('invalid or missing solution');
+      }
+      const outPath = join(outputDir, st.id);
+      mkdirSync(outPath, { recursive: true });
+      writeFileSync(join(outPath, 'solution.txt'), st.bestMoves.map(moveToString).join(' ') + '\n');
+    } catch (err) {
+      reportFailure(st.id, 'no answer written', err);
     }
-    const outPath = join(outputDir, st.id);
-    mkdirSync(outPath, { recursive: true });
-    writeFileSync(join(outPath, 'solution.txt'), st.bestMoves.map(moveToString).join(' ') + '\n');
   }
+  if (failures > 0) process.stderr.write(`${failures} failure(s); every other instance was answered\n`);
 }
 
 main();
