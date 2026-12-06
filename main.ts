@@ -640,6 +640,7 @@ interface Tables {
   fsMove: Int32Array;          // [cls * 18 + m] -> (nextCls << 4) | s_step
   fsDist: Uint8Array;          // [cls] -> G1 への FlipSlice 下界 (64 KB, L1/L2 常駐)
   twistDist: Uint8Array;       // [t] -> G1 への Twist 下界 (2.2 KB, L1 常駐)
+  sliceDist: Uint8Array;       // [sl] -> G1 への Slice 下界 (495 B, L1 常駐)
   sliceTwistPrun: Uint8Array;  // [slice * N_TWIST + twist] (1.08 MB)
   fstPrun: Uint8Array;         // 4-bit パック [cls * N_TWIST + conjTwist] (67.2 MiB, 距離 0..9 厳密)
   cpermMove18: Uint16Array;
@@ -849,6 +850,26 @@ function buildTables(): Tables {
     }
   }
 
+  const sliceDist = new Uint8Array(N_SLICE).fill(0xff);
+  {
+    const q = new Int32Array(N_SLICE);
+    let h = 0, t = 0;
+    sliceDist[0] = 0;
+    q[t++] = 0;
+    while (h < t) {
+      const cur = q[h++];
+      const d = sliceDist[cur] + 1;
+      const off = cur * NUM_MOVES;
+      for (let m = 0; m < NUM_MOVES; m++) {
+        const nxt = sliceMove[off + m];
+        if (sliceDist[nxt] === 0xff) {
+          sliceDist[nxt] = d;
+          q[t++] = nxt;
+        }
+      }
+    }
+  }
+
   const fsDist = new Uint8Array(N_FS_CLS).fill(0xff);
   {
     const q = new Int32Array(N_FS_CLS);
@@ -928,10 +949,21 @@ function buildTables(): Tables {
       if (fsDist[cls] > d) continue;
       const base = cls * N_TWIST;
       let cnt = 0;
-      for (let t = 0; t < N_TWIST; t++) {
-        const idx = base + t;
-        const val = (fstPrun[idx >>> 1] >>> ((idx & 1) << 2)) & 0xf;
-        if (val === d) activeTwists[cnt++] = t;
+      let t = 0;
+      if ((base & 1) === 1) {
+        if ((fstPrun[base >>> 1] >>> 4) === d) activeTwists[cnt++] = 0;
+        t = 1;
+      }
+      let bi = (base + t) >>> 1;
+      const limitT = N_TWIST - 1;
+      while (t < limitT) {
+        const b = fstPrun[bi++];
+        if ((b & 0xf) === d) activeTwists[cnt++] = t;
+        if ((b >>> 4) === d) activeTwists[cnt++] = t + 1;
+        t += 2;
+      }
+      if (t < N_TWIST) {
+        if ((fstPrun[bi] & 0xf) === d) activeTwists[cnt++] = t;
       }
       if (cnt === 0) continue;
 
@@ -1199,7 +1231,7 @@ function buildTables(): Tables {
   const cp8 = buildPermSym8(cpConj8, cpermMove10);
   const ep8 = buildPermSym8(epConj8, epermMove10);
 
-  // 12 ピース結合 4-bit プルーニングテーブルのバッチ BFS 構築（距離 0..11 厳密、12 以上を 12）
+  // 12 ピース結合 4-bit プルーニングテーブルのバッチ BFS 構築（距離 0..10 厳密、11 以上を 11）
   const build12PiecePrun4 = (
     clsCount: number,
     clsMove10: Int32Array,
@@ -1209,8 +1241,8 @@ function buildTables(): Tables {
   ): Uint8Array => {
     const total = clsCount * N_U4;
     const prun = new Uint8Array((total + 1) >>> 1);
-    prun.fill(0xcc); // 初期値 12
-    prun[0] = 0xc0;  // index 0 = 0
+    prun.fill(0xbb); // 初期値 11
+    prun[0] = 0xb0;  // index 0 = 0
 
     // 距離 0..5 は BFS キューで高速展開
     const q = new Int32Array(250_000);
@@ -1232,7 +1264,7 @@ function buildTables(): Tables {
         const nIdx = nc * N_U4 + nu4;
         const bi = nIdx >>> 1;
         const sh = (nIdx & 1) << 2;
-        if (((prun[bi] >>> sh) & 0xf) !== 12) continue;
+        if (((prun[bi] >>> sh) & 0xf) !== 11) continue;
         prun[bi] = (prun[bi] & (0xf0 >>> sh)) | (nd << sh);
         if (nd < 5) q[qt++] = nIdx;
         const ss = clsSelfSym[nc];
@@ -1243,7 +1275,7 @@ function buildTables(): Tables {
               const nIdx2 = nc * N_U4 + nu42;
               const bi2 = nIdx2 >>> 1;
               const sh2 = (nIdx2 & 1) << 2;
-              if (((prun[bi2] >>> sh2) & 0xf) === 12) {
+              if (((prun[bi2] >>> sh2) & 0xf) === 11) {
                 prun[bi2] = (prun[bi2] & (0xf0 >>> sh2)) | (nd << sh2);
                 if (nd < 5) q[qt++] = nIdx2;
               }
@@ -1253,9 +1285,9 @@ function buildTables(): Tables {
       }
     }
 
-    // 距離 5..10 をクラス単位バッチ BFS で展開（距離 6..11 を厳密記録）
+    // 距離 5..9 をクラス単位バッチ BFS で展開（距離 6..10 を厳密記録）
     const activeU4 = new Uint16Array(N_U4);
-    for (let d = 5; d <= 10; d++) {
+    for (let d = 5; d <= 9; d++) {
       const nd = d + 1;
       for (let cls = 0; cls < clsCount; cls++) {
         const base = cls * N_U4;
@@ -1284,9 +1316,9 @@ function buildTables(): Tables {
               const bi = nIdx >>> 1;
               const b = prun[bi];
               if ((nIdx & 1) === 0) {
-                if ((b & 0x0f) === 12) prun[bi] = (b & 0xf0) | nd;
+                if ((b & 0x0f) === 11) prun[bi] = (b & 0xf0) | nd;
               } else {
-                if ((b & 0xf0) === 0xc0) prun[bi] = (b & 0x0f) | (nd << 4);
+                if ((b & 0xf0) === 0xb0) prun[bi] = (b & 0x0f) | (nd << 4);
               }
             }
           } else {
@@ -1295,7 +1327,7 @@ function buildTables(): Tables {
               const nIdx = ncBase + nu4;
               const bi = nIdx >>> 1;
               const sh = (nIdx & 1) << 2;
-              if (((prun[bi] >>> sh) & 0xf) !== 12) continue;
+              if (((prun[bi] >>> sh) & 0xf) !== 11) continue;
               prun[bi] = (prun[bi] & (0xf0 >>> sh)) | (nd << sh);
               for (let s = 1; s < 8; s++) {
                 if ((ss >>> s) & 1) {
@@ -1303,7 +1335,7 @@ function buildTables(): Tables {
                   const nIdx2 = ncBase + nu42;
                   const bi2 = nIdx2 >>> 1;
                   const sh2 = (nIdx2 & 1) << 2;
-                  if (((prun[bi2] >>> sh2) & 0xf) === 12) {
+                  if (((prun[bi2] >>> sh2) & 0xf) === 11) {
                     prun[bi2] = (prun[bi2] & (0xf0 >>> sh2)) | (nd << sh2);
                   }
                 }
@@ -1329,6 +1361,7 @@ function buildTables(): Tables {
     fsMove,
     fsDist,
     twistDist,
+    sliceDist,
     sliceTwistPrun,
     fstPrun,
     cpermMove18,
@@ -1409,125 +1442,132 @@ function verifySolution(initial: Cubie, moves: number[]): boolean {
 }
 
 // 探索制御パラメータ（完全決定的・時刻/乱数不使用・展開ノードベース）
-const TOTAL_NODE_BUDGET = 42_000_000;
+const TOTAL_NODE_BUDGET = 40_000_000;
 const INITIAL_NODES_PER_CUBE = 350_000;
-const SLICE_NODES = 160_000;
-const MAX_RAW_D1 = 18;
+const SLICE_NODES = 180_000;
 
 // 現在の最良手数に応じた予算配分重み（長いキューブほど優先的に短縮）
 function lengthWeight(bestLen: number): number {
   if (bestLen <= 14) return 0; // par は 14..16 のため 14 手以下は確定 1,000 点満点
   if (bestLen === 15) return 1;
   if (bestLen === 16) return 3;
-  if (bestLen === 17) return 7;
-  if (bestLen === 18) return 15;
-  if (bestLen === 19) return 26;
-  return 40;
+  if (bestLen === 17) return 8;
+  if (bestLen === 18) return 16;
+  if (bestLen === 19) return 28;
+  return 44;
 }
 
-interface ViewSpec {
-  sym: number;        // 軸変換対称性 (0, 16, 32)
-  inverse: boolean;   // 逆キューブ探索フラグ
-  preMove: number;    // 左掛け G1 外ムーブ (-1 は基本 6 ビュー)
-  costOffset: number; // preMove >= 0 なら 1、基本ビューなら 0
-  h0: number;         // 初期 FSTPrun 下界
-  ep0: Uint8Array;    // 初期エッジ順列
-  cperm0: number;
-  twist0: number;
-  slice0: number;
-  fsCls0: number;
-  fsSym0: number;
+// 多段左掛け Pre-move 階層スケジュール (preLen = 0..5, minD1..maxD1 の 1 パス範囲統合)
+interface TierSpec {
+  preLen: number;
+  minD1: number;
+  maxD1: number;
+}
+
+const TIERS: readonly TierSpec[] = [
+  // 極浅・一瞬（合計数万ノード）
+  { preLen: 0, minD1: 0, maxD1: 10 },
+  { preLen: 1, minD1: 0, maxD1: 10 },
+  { preLen: 2, minD1: 0, maxD1: 8 },
+  { preLen: 3, minD1: 0, maxD1: 7 },
+  { preLen: 4, minD1: 0, maxD1: 6 },
+  // 中規模帯（10万〜60万ノード/Tier: 解中央に G1 を持つ 15〜16 手解を量産）
+  { preLen: 0, minD1: 11, maxD1: 11 },
+  { preLen: 1, minD1: 11, maxD1: 11 },
+  { preLen: 2, minD1: 9, maxD1: 9 },
+  { preLen: 3, minD1: 8, maxD1: 8 },
+  { preLen: 4, minD1: 7, maxD1: 7 },
+  { preLen: 5, minD1: 0, maxD1: 6 },
+  // 本格深掘り帯（高多様性な多段 Pre-move を優先配置）
+  { preLen: 0, minD1: 12, maxD1: 12 },
+  { preLen: 2, minD1: 10, maxD1: 10 },
+  { preLen: 3, minD1: 9, maxD1: 9 },
+  { preLen: 4, minD1: 8, maxD1: 8 },
+  { preLen: 1, minD1: 12, maxD1: 12 },
+  // 最深帯（18〜19 手が残った超難問向け）
+  { preLen: 2, minD1: 11, maxD1: 11 },
+  { preLen: 5, minD1: 7, maxD1: 7 },
+  { preLen: 0, minD1: 13, maxD1: 13 },
+  { preLen: 3, minD1: 10, maxD1: 10 },
+  { preLen: 4, minD1: 9, maxD1: 9 },
+  { preLen: 1, minD1: 13, maxD1: 13 },
+];
+
+// 左掛け専用インライン乗算 dst = mCubie * cur
+function mulLeftFast(mCubie: Cubie, cur: Cubie, dst: Cubie): void {
+  const mco = mCubie.co, mcp = mCubie.cp;
+  const cco = cur.co, ccp = cur.cp;
+  const dco = dst.co, dcp = dst.cp;
+  for (let i = 0; i < 8; i++) {
+    const src = ccp[i];
+    dcp[i] = mcp[src];
+    let o = mco[src] + cco[i];
+    if (o >= 3) o -= 3;
+    dco[i] = o;
+  }
+  const mep = mCubie.ep, meo = mCubie.eo;
+  const cep = cur.ep, ceo = cur.eo;
+  const dep = dst.ep, deo = dst.eo;
+  for (let i = 0; i < 12; i++) {
+    const src = cep[i];
+    dep[i] = mep[src];
+    deo[i] = meo[src] ^ ceo[i];
+  }
+}
+
+interface BaseView {
+  sym: number;
+  inverse: boolean;
+  cubie: Cubie;
 }
 
 interface CubeSearchState {
   id: string;
   initial: Cubie;
-  views: ViewSpec[];       // 0..5: 基本 6 ビュー, 6..53: 左掛け Pre-move 48 ビュー
-  viewRootIdx: Int16Array; // 各ビューの独立した 2 手カーソル (0..324, 324 で当該 rawD1 完了)
+  bases: BaseView[]; // 6 基本ビュー (3 軸 × 順/逆)
   bestMoves: number[] | null;
   bestLen: number;
   spentNodes: number;
   done: boolean;
-  // 中断・再開用カーソル（生の Phase 1 深さ rawD1 -> ビュー位置 viewPos）
-  rawD1: number;
-  viewPos: number;
+  // 階層スケジュール進捗カーソル（無損失中断・再開用）
+  tierIdx: number;
+  bucketIdx: number;
+  subRootIdx: number;
 }
 
-function createCubeSearchState(id: string, initial: Cubie, tbl: Tables): CubeSearchState {
+function createCubeSearchState(id: string, initial: Cubie): CubeSearchState {
   if (isCubieSolved(initial)) {
     return {
       id,
       initial,
-      views: [],
-      viewRootIdx: new Int16Array(0),
+      bases: [],
       bestMoves: [],
       bestLen: 0,
       spentNodes: 0,
       done: true,
-      rawD1: 0,
-      viewPos: 0,
+      tierIdx: TIERS.length,
+      bucketIdx: 0,
+      subRootIdx: 0,
     };
   }
-
   const invInitial = invertCubie(initial);
-  const views: ViewSpec[] = [];
-  const baseCubies: { sym: number; inverse: boolean; cubie: Cubie }[] = [];
-
-  const pushView = (sym: number, inverse: boolean, preMove: number, costOffset: number, c: Cubie): void => {
-    const sl = getSlice(c);
-    const fl = getFlip(c);
-    const tw = getTwist(c);
-    const packedFS = tbl.fsClass[sl * N_FLIP + fl];
-    const fsCls0 = packedFS >>> 4;
-    const fsSym0 = packedFS & 15;
-    const fstIdx = fsCls0 * N_TWIST + tbl.twistConj[fsSym0 * N_TWIST + tw];
-    const h0 = (tbl.fstPrun[fstIdx >>> 1] >>> ((fstIdx & 1) << 2)) & 0xf;
-    views.push({
-      sym,
-      inverse,
-      preMove,
-      costOffset,
-      h0,
-      ep0: new Uint8Array(c.ep),
-      cperm0: getCPerm(c),
-      twist0: tw,
-      slice0: sl,
-      fsCls0,
-      fsSym0,
-    });
-  };
-
-  // 0..5: 基本 6 ビュー (3 軸 × 順/逆)
+  const bases: BaseView[] = [];
   for (const sym of [0, 16, 32]) {
     for (const inverse of [false, true]) {
-      const base = inverse ? invInitial : initial;
-      const c = conjugateCubie(base, sym);
-      baseCubies.push({ sym, inverse, cubie: c });
-      pushView(sym, inverse, -1, 0, c);
+      bases.push({ sym, inverse, cubie: conjugateCubie(inverse ? invInitial : initial, sym) });
     }
   }
-
-  // 6..53: 左掛け Pre-move 48 ビュー（基本 6 ビュー × G1 外 8 手）
-  for (let pIdx = 0; pIdx < NON_G1_MOVES.length; pIdx++) {
-    const pMove = NON_G1_MOVES[pIdx];
-    const pCubie = MOVE_CUBIES[pMove];
-    for (let bIdx = 0; bIdx < baseCubies.length; bIdx++) {
-      const b = baseCubies[bIdx];
-      pushView(b.sym, b.inverse, pMove, 1, mulCubie(pCubie, b.cubie));
-    }
-  }
-
   return {
     id,
     initial,
-    views,
-    viewRootIdx: new Int16Array(views.length),
+    bases,
     bestMoves: null,
     bestLen: 99,
     spentNodes: 0,
     done: false,
-    rawD1: 0,
-    viewPos: 0,
+    tierIdx: 0,
+    bucketIdx: 0,
+    subRootIdx: 0,
   };
 }
 
@@ -1536,14 +1576,22 @@ class SearchEngine {
   private tbl: Tables;
   private p1Moves = new Int32Array(24);
   private p2Moves = new Int32Array(24);
+  private preMoves = new Int32Array(8);
+  private curPreLen = 0;
+  private curSym = 0;
+  private curInverse = false;
+  private curEp0 = new Uint8Array(12);
+  private curCperm0 = 0;
+
   private epWorkA = new Uint8Array(12);
   private epWorkB = new Uint8Array(12);
+  private cubieBufs: Cubie[] = [];
   private sliceLimit = 0;
   private curState!: CubeSearchState;
-  private curView!: ViewSpec;
 
   constructor(tbl: Tables) {
     this.tbl = tbl;
+    for (let i = 0; i < 8; i++) this.cubieBufs.push(createSolvedCubie());
   }
 
   // Phase 2 の下界関数（従来の MPerm 2 表 + 12 ピース結合 4 通りの最大値）
@@ -1604,7 +1652,6 @@ class SearchEngine {
     for (let i = 0; i < NUM_P2_MOVES; i++) {
       const allM = P2_TO_ALL[i];
       const f = (allM / 3) | 0;
-      // depth2 === 0（Phase 1/2 境界）では同一面のみ禁止し、対面手（例: L の後の R2）を許可して浅い d1 で解を拾う
       if (depth2 === 0) {
         if (f === prevFace) continue;
       } else if (!canFollowFace(prevFace, f)) {
@@ -1620,18 +1667,18 @@ class SearchEngine {
     return false;
   }
 
-  private decodeSolution(v: ViewSpec, d1: number, d2: number): number[] {
+  private decodeSolution(d1: number, d2: number): number[] {
     const seq: number[] = [];
     for (let i = 0; i < d1; i++) seq.push(this.p1Moves[i]);
     for (let i = 0; i < d2; i++) seq.push(this.p2Moves[i]);
-    if (v.preMove >= 0) seq.push(v.preMove);
+    for (let i = 0; i < this.curPreLen; i++) seq.push(this.preMoves[i]);
 
-    const invS = SYM_INV[v.sym];
+    const invS = SYM_INV[this.curSym];
     const mapped = new Array<number>(seq.length);
     for (let i = 0; i < seq.length; i++) {
       mapped[i] = SYM_MOVE[invS * 18 + seq[i]];
     }
-    if (v.inverse) {
+    if (this.curInverse) {
       mapped.reverse();
       for (let i = 0; i < mapped.length; i++) mapped[i] = invertMove(mapped[i]);
     }
@@ -1641,21 +1688,19 @@ class SearchEngine {
   // Phase 1 の葉（G1 到達時）のみ cp と ep を遅延復元して Phase 2 を起動
   private tryPhase2(d1: number): void {
     const st = this.curState;
-    const v = this.curView;
-    const maxD2 = st.bestLen - 1 - d1 - v.costOffset;
+    const maxD2 = st.bestLen - 1 - d1 - this.curPreLen;
     if (maxD2 < 0) return;
 
     const t = this.tbl;
-    let cp = v.cperm0;
+    let cp = this.curCperm0;
     for (let i = 0; i < d1; i++) {
       cp = t.cpermMove18[cp * NUM_MOVES + this.p1Moves[i]];
     }
-    // ep 復元前に cperm 単体下界で早期枝刈り
     if (t.cpermMinDist[cp] > maxD2) return;
 
     let srcEp = this.epWorkA;
     let dstEp = this.epWorkB;
-    srcEp.set(v.ep0);
+    srcEp.set(this.curEp0);
     for (let i = 0; i < d1; i++) {
       const moveEp = MOVE_CUBIES[this.p1Moves[i]].ep;
       for (let e = 0; e < 12; e++) dstEp[e] = srcEp[moveEp[e]];
@@ -1672,7 +1717,7 @@ class SearchEngine {
     const lastFace = d1 > 0 ? (this.p1Moves[d1 - 1] / 3) | 0 : -1;
     for (let d2 = minP2; d2 <= maxD2; d2++) {
       if (this.searchP2(cp, ep, mp, d2, lastFace, 0)) {
-        const cand = this.decodeSolution(v, d1, d2);
+        const cand = this.decodeSolution(d1, d2);
         if (cand.length < st.bestLen && verifySolution(st.initial, cand)) {
           st.bestLen = cand.length;
           st.bestMoves = cand;
@@ -1704,20 +1749,17 @@ class SearchEngine {
     const fsOff = fsCls * NUM_MOVES;
     const symMOff = fsSym * NUM_MOVES;
 
-    // rem === 1 専用高速ショートカット:
-    // Phase 1 の最終手は必ず G1 外の 8 手であり、次で twist === 0 && fsCls === 0 になる必要がある
     if (rem === 1) {
       for (let i = 0; i < 8; i++) {
         const m = NON_G1_MOVES[i];
         const f = (m / 3) | 0;
         if (!canFollowFace(prevFace, f)) continue;
         if (t.twistMoveByT[tOff + m] !== 0) continue;
-        const mappedM = SYM_MOVE[symMOff + m];
-        if ((t.fsMove[fsOff + mappedM] >>> 4) !== 0) continue;
+        if ((t.fsMove[fsOff + SYM_MOVE[symMOff + m]] >>> 4) !== 0) continue;
         this.p1Moves[depth1] = m;
         this.tryPhase2(depth1 + 1);
         if (st.done || (st.spentNodes >= this.sliceLimit && st.bestMoves !== null)) return;
-        if (depth1 + 1 + this.curView.costOffset >= st.bestLen) return;
+        if (depth1 + 1 + this.curPreLen >= st.bestLen) return;
       }
       return;
     }
@@ -1753,141 +1795,348 @@ class SearchEngine {
       this.p1Moves[depth1] = m;
       this.searchP1(nc, ns, nt, nsl, nrem, f, depth1 + 1);
       if (st.done || (st.spentNodes >= this.sliceLimit && st.bestMoves !== null)) return;
-      if (depth1 + rem + this.curView.costOffset >= st.bestLen) return;
+      if (depth1 + rem + this.curPreLen >= st.bestLen) return;
     }
   }
 
-  // 指定キューブに対して追加ノードスライスを実行（rawD1 順・基本 6 ビュー → Pre-move 48 ビュー完走）
-  public runSlice(st: CubeSearchState, addNodes: number): void {
-    if (st.done) return;
-    this.curState = st;
-    this.sliceLimit = st.spentNodes + addNodes;
-    const t = this.tbl;
-    const numViews = st.views.length;
-    const maxRootIdx = NUM_MOVES * NUM_MOVES;
+  // 最内層ゼロコピー判定を通過したごく少数のビューに対して minD1..maxD1 の探索を実行
+  private runFilteredViewRange(
+    mInner: number,
+    curC: Cubie,
+    cls: number,
+    fsSym: number,
+    tw: number,
+    sl: number,
+    h0: number,
+    minD1: number,
+    maxD1: number,
+  ): void {
+    const st = this.curState;
+    const startD1 = h0 > minD1 ? h0 : minD1;
+    const endD1 = maxD1 < st.bestLen - 1 - this.curPreLen ? maxD1 : st.bestLen - 1 - this.curPreLen;
+    if (startD1 > endD1) return;
 
-    while (!st.done) {
-      if (st.spentNodes >= this.sliceLimit && st.bestMoves !== null) break;
-      if (st.rawD1 > MAX_RAW_D1 || st.rawD1 >= st.bestLen) {
-        st.done = true;
-        break;
-      }
+    const dstC = this.cubieBufs[0];
+    mulLeftFast(MOVE_CUBIES[mInner], curC, dstC);
+    this.curEp0.set(dstC.ep);
+    this.curCperm0 = getCPerm(dstC);
+    this.preMoves[0] = mInner;
 
-      if (st.viewPos >= numViews) {
-        st.rawD1++;
-        st.viewRootIdx.fill(0);
-        st.viewPos = 0;
-        continue;
-      }
-
-      const vi = st.viewPos;
-      const v = st.views[vi];
-      this.curView = v;
-      const d1 = st.rawD1;
-
-      if (d1 + v.costOffset >= st.bestLen || v.h0 > d1) {
-        st.viewRootIdx[vi] = maxRootIdx;
-        st.viewPos++;
-        continue;
-      }
-
+    for (let d1 = startD1; d1 <= endD1; d1++) {
+      if (st.done || (st.spentNodes >= this.sliceLimit && st.bestMoves !== null)) return;
+      if (d1 + this.curPreLen >= st.bestLen) return;
       if (d1 === 0) {
-        if (v.fsCls0 === 0 && v.twist0 === 0) {
-          this.tryPhase2(0);
-        }
-        st.viewRootIdx[vi] = maxRootIdx;
-        st.viewPos++;
-        continue;
+        if (cls === 0 && tw === 0) this.tryPhase2(0);
+      } else {
+        this.searchP1(cls, fsSym, tw, sl, d1, -1, 0);
+      }
+    }
+  }
+
+  // preLen = 0 または 1 の単一ビューを 2 手展開カーソル (subRootIdx) 付きで実行
+  private runViewWithSubCursor(st: CubeSearchState, c: Cubie, d1: number, addNodes: number): boolean {
+    if (d1 + this.curPreLen >= st.bestLen) return true;
+    const t = this.tbl;
+    const tw = getTwist(c);
+    if (d1 <= 6 && t.twistDist[tw] > d1) return true;
+    const sl = getSlice(c);
+    const fl = getFlip(c);
+    const pk = t.fsClass[sl * N_FLIP + fl];
+    const cls = pk >>> 4;
+    if (d1 <= 8 && t.fsDist[cls] > d1) return true;
+    if (d1 <= 9 && t.sliceTwistPrun[sl * N_TWIST + tw] > d1) return true;
+    const fsSym = pk & 15;
+    if (d1 <= 9) {
+      const idx = cls * N_TWIST + t.twistConj[fsSym * N_TWIST + tw];
+      if (((t.fstPrun[idx >>> 1] >>> ((idx & 1) << 2)) & 0xf) > d1) return true;
+    }
+
+    this.curEp0.set(c.ep);
+    this.curCperm0 = getCPerm(c);
+
+    if (d1 === 0) {
+      if (cls === 0 && tw === 0) this.tryPhase2(0);
+      return true;
+    }
+    if (d1 <= 2) {
+      this.searchP1(cls, fsSym, tw, sl, d1, -1, 0);
+      return true;
+    }
+
+    const tOff0 = tw * NUM_MOVES;
+    const sOff0 = sl * NUM_MOVES;
+    const fsOff0 = cls * NUM_MOVES;
+    const symMOff0 = fsSym * NUM_MOVES;
+    const nrem1 = d1 - 1;
+    const nrem2 = d1 - 2;
+    let rIdx = st.subRootIdx;
+
+    while (rIdx < 324) {
+      if (st.done || (st.spentNodes >= this.sliceLimit && st.bestMoves !== null)) break;
+      if (d1 + this.curPreLen >= st.bestLen) { rIdx = 324; break; }
+      const m0 = (rIdx / NUM_MOVES) | 0;
+      const m1 = rIdx - m0 * NUM_MOVES;
+      const f0 = (m0 / 3) | 0;
+      const f1 = (m1 / 3) | 0;
+      if (!canFollowFace(f0, f1)) { rIdx++; continue; }
+
+      const nt1 = t.twistMoveByT[tOff0 + m0];
+      if (nrem1 <= 6 && t.twistDist[nt1] > nrem1) { rIdx = (m0 + 1) * 18; continue; }
+      const pk1 = t.fsMove[fsOff0 + SYM_MOVE[symMOff0 + m0]];
+      const nc1 = pk1 >>> 4;
+      if (nrem1 <= 8 && t.fsDist[nc1] > nrem1) { rIdx = (m0 + 1) * 18; continue; }
+      const nsl1 = t.sliceMove[sOff0 + m0];
+      if (nrem1 <= 9 && t.sliceTwistPrun[nsl1 * N_TWIST + nt1] > nrem1) { rIdx = (m0 + 1) * 18; continue; }
+      const ns1 = SYM_MUL16[(pk1 & 15) * 16 + fsSym];
+      if (nrem1 <= 9) {
+        const i1 = nc1 * N_TWIST + t.twistConj[ns1 * N_TWIST + nt1];
+        if (((t.fstPrun[i1 >>> 1] >>> ((i1 & 1) << 2)) & 0xf) > nrem1) { rIdx = (m0 + 1) * 18; continue; }
       }
 
-      if (d1 === 1 || d1 === 2) {
-        this.searchP1(v.fsCls0, v.fsSym0, v.twist0, v.slice0, d1, -1, 0);
-        st.viewRootIdx[vi] = maxRootIdx;
-        st.viewPos++;
-        continue;
-      }
-
-      // d1 >= 3 の場合はルート 2 手 (m0, m1) の 324 通り（有効 243 分岐）単位で中断・再開を実現
-      const tOff0 = v.twist0 * NUM_MOVES;
-      const sOff0 = v.slice0 * NUM_MOVES;
-      const fsOff0 = v.fsCls0 * NUM_MOVES;
-      const symMOff0 = v.fsSym0 * NUM_MOVES;
-      const nrem1 = d1 - 1;
-      const nrem2 = d1 - 2;
-      let rIdx = st.viewRootIdx[vi];
-
-      while (rIdx < maxRootIdx) {
-        if (st.done || (st.spentNodes >= this.sliceLimit && st.bestMoves !== null)) break;
-        const m0 = (rIdx / NUM_MOVES) | 0;
-        const m1 = rIdx - m0 * NUM_MOVES;
-        const f0 = (m0 / 3) | 0;
-        const f1 = (m1 / 3) | 0;
-        if (!canFollowFace(f0, f1)) {
-          rIdx++;
-          continue;
-        }
-
-        // 1 手目 m0 の遷移と枝刈り
-        const nt1 = t.twistMoveByT[tOff0 + m0];
-        if (nrem1 <= 6 && t.twistDist[nt1] > nrem1) {
-          rIdx = (m0 + 1) * NUM_MOVES;
-          continue;
-        }
-        const packed1 = t.fsMove[fsOff0 + SYM_MOVE[symMOff0 + m0]];
-        const nc1 = packed1 >>> 4;
-        if (nrem1 <= 8 && t.fsDist[nc1] > nrem1) {
-          rIdx = (m0 + 1) * NUM_MOVES;
-          continue;
-        }
-        const nsl1 = t.sliceMove[sOff0 + m0];
-        if (nrem1 <= 9 && t.sliceTwistPrun[nsl1 * N_TWIST + nt1] > nrem1) {
-          rIdx = (m0 + 1) * NUM_MOVES;
-          continue;
-        }
-        const ns1 = SYM_MUL16[(packed1 & 15) * 16 + v.fsSym0];
-        if (nrem1 <= 9) {
-          const fstIdx1 = nc1 * N_TWIST + t.twistConj[ns1 * N_TWIST + nt1];
-          if (((t.fstPrun[fstIdx1 >>> 1] >>> ((fstIdx1 & 1) << 2)) & 0xf) > nrem1) {
-            rIdx = (m0 + 1) * NUM_MOVES;
-            continue;
-          }
-        }
-
-        // 2 手目 m1 の遷移と枝刈り
-        const nt2 = t.twistMoveByT[nt1 * NUM_MOVES + m1];
-        if (nrem2 > 6 || t.twistDist[nt2] <= nrem2) {
-          const packed2 = t.fsMove[nc1 * NUM_MOVES + SYM_MOVE[ns1 * NUM_MOVES + m1]];
-          const nc2 = packed2 >>> 4;
-          if (nrem2 > 8 || t.fsDist[nc2] <= nrem2) {
-            const nsl2 = t.sliceMove[nsl1 * NUM_MOVES + m1];
-            if (nrem2 > 9 || t.sliceTwistPrun[nsl2 * N_TWIST + nt2] <= nrem2) {
-              const ns2 = SYM_MUL16[(packed2 & 15) * 16 + ns1];
-              let ok2 = true;
-              if (nrem2 <= 9) {
-                const fstIdx2 = nc2 * N_TWIST + t.twistConj[ns2 * N_TWIST + nt2];
-                if (((t.fstPrun[fstIdx2 >>> 1] >>> ((fstIdx2 & 1) << 2)) & 0xf) > nrem2) ok2 = false;
-              }
-              if (ok2) {
-                this.p1Moves[0] = m0;
-                this.p1Moves[1] = m1;
-                const prevNodes = st.spentNodes;
-                this.searchP1(nc2, ns2, nt2, nsl2, nrem2, f1, 2);
-                if (st.spentNodes >= this.sliceLimit && st.bestMoves !== null && !st.done) {
-                  if (st.spentNodes - prevNodes >= (SLICE_NODES >>> 1)) {
-                    rIdx++;
-                  }
-                  break;
-                }
+      const nt2 = t.twistMoveByT[nt1 * NUM_MOVES + m1];
+      if (nrem2 > 6 || t.twistDist[nt2] <= nrem2) {
+        const pk2 = t.fsMove[nc1 * NUM_MOVES + SYM_MOVE[ns1 * NUM_MOVES + m1]];
+        const nc2 = pk2 >>> 4;
+        if (nrem2 > 8 || t.fsDist[nc2] <= nrem2) {
+          const nsl2 = t.sliceMove[nsl1 * NUM_MOVES + m1];
+          if (nrem2 > 9 || t.sliceTwistPrun[nsl2 * N_TWIST + nt2] <= nrem2) {
+            const ns2 = SYM_MUL16[(pk2 & 15) * 16 + ns1];
+            let ok2 = true;
+            if (nrem2 <= 9) {
+              const i2 = nc2 * N_TWIST + t.twistConj[ns2 * N_TWIST + nt2];
+              if (((t.fstPrun[i2 >>> 1] >>> ((i2 & 1) << 2)) & 0xf) > nrem2) ok2 = false;
+            }
+            if (ok2) {
+              this.p1Moves[0] = m0;
+              this.p1Moves[1] = m1;
+              const prev = st.spentNodes;
+              this.searchP1(nc2, ns2, nt2, nsl2, nrem2, f1, 2);
+              if (st.spentNodes >= this.sliceLimit && st.bestMoves !== null && !st.done) {
+                if (st.spentNodes - prev >= (addNodes >>> 1)) rIdx++;
+                break;
               }
             }
           }
         }
-        rIdx++;
+      }
+      rIdx++;
+    }
+    st.subRootIdx = rIdx;
+    return rIdx >= 324;
+  }
+
+  // 再帰的に残り idx..0 の左掛け Pre-move を展開
+  // 最内層 idx === 0 (G1 外 8 手) はゼロコピー・レジスタ直計算で tw/sl/fl/h0 を算出し、通過ビューのみ Cubie 構築
+  private enumInnerPre(idx: number, prevOuterFace: number, curC: Cubie, minD1: number, maxD1: number): void {
+    const st = this.curState;
+    if (st.done || (st.spentNodes >= this.sliceLimit && st.bestMoves !== null)) return;
+    const effMaxD1 = maxD1 < st.bestLen - 1 - this.curPreLen ? maxD1 : st.bestLen - 1 - this.curPreLen;
+    if (minD1 > effMaxD1) return;
+
+    if (idx === 0) {
+      const t = this.tbl;
+      const ccp = curC.cp, cco = curC.co, cep = curC.ep, ceo = curC.eo;
+      const twistDist = t.twistDist;
+      const sliceDist = t.sliceDist;
+      const fsClass = t.fsClass;
+      const fsDist = t.fsDist;
+      const sliceTwistPrun = t.sliceTwistPrun;
+      const twistConj = t.twistConj;
+      const fstPrun = t.fstPrun;
+
+      for (let i = 0; i < 8; i++) {
+        const m = NON_G1_MOVES[i];
+        const f = (m / 3) | 0;
+        if (!canFollowFace(f, prevOuterFace)) continue;
+
+        const mc = MOVE_CUBIES[m];
+        const mco = mc.co;
+        let tw = 0;
+        for (let c = 0; c < 7; c++) {
+          let o = mco[ccp[c]] + cco[c];
+          if (o >= 3) o -= 3;
+          tw = tw * 3 + o;
+        }
+        if (effMaxD1 <= 5 && twistDist[tw] > effMaxD1) continue;
+
+        const mep = mc.ep;
+        const meo = mc.eo;
+        let sl = 0;
+        let k = 0;
+        for (let e = 11; e >= 0; e--) {
+          if (mep[cep[e]] >= 8) {
+            k++;
+            sl += C_NK[(11 - e) * 5 + k];
+          }
+        }
+        if (effMaxD1 <= 6 && sliceDist[sl] > effMaxD1) continue;
+        if (effMaxD1 <= 9 && sliceTwistPrun[sl * N_TWIST + tw] > effMaxD1) continue;
+
+        let fl = 0;
+        for (let e = 0; e < 11; e++) {
+          fl = (fl << 1) | (meo[cep[e]] ^ ceo[e]);
+        }
+
+        const pk = fsClass[(sl << 11) | fl];
+        const cls = pk >>> 4;
+        if (effMaxD1 <= 8 && fsDist[cls] > effMaxD1) continue;
+        const fsSym = pk & 15;
+        let h0 = 0;
+        if (effMaxD1 <= 9) {
+          const fIdx = cls * N_TWIST + twistConj[fsSym * N_TWIST + tw];
+          h0 = (fstPrun[fIdx >>> 1] >>> ((fIdx & 1) << 2)) & 0xf;
+          if (h0 > effMaxD1) continue;
+        }
+
+        this.runFilteredViewRange(m, curC, cls, fsSym, tw, sl, h0, minD1, effMaxD1);
+        if (st.done || (st.spentNodes >= this.sliceLimit && st.bestMoves !== null)) return;
+        if (minD1 + this.curPreLen >= st.bestLen) return;
+      }
+      return;
+    }
+
+    const dstC = this.cubieBufs[idx];
+    for (let m = 0; m < NUM_MOVES; m++) {
+      const f = (m / 3) | 0;
+      if (!canFollowFace(f, prevOuterFace)) continue;
+      this.preMoves[idx] = m;
+      mulLeftFast(MOVE_CUBIES[m], curC, dstC);
+      this.enumInnerPre(idx - 1, f, dstC, minD1, effMaxD1);
+      if (st.done || (st.spentNodes >= this.sliceLimit && st.bestMoves !== null)) return;
+      if (minD1 + this.curPreLen >= st.bestLen) return;
+    }
+  }
+
+  // 指定キューブに対して追加ノードスライスを実行（6 方向均等インターリーブ・バケット単位中断対応）
+  public runSlice(st: CubeSearchState, addNodes: number): void {
+    if (st.done) return;
+    this.curState = st;
+    this.sliceLimit = st.spentNodes + addNodes;
+
+    while (!st.done) {
+      if (st.spentNodes >= this.sliceLimit && st.bestMoves !== null) break;
+      if (st.tierIdx >= TIERS.length) {
+        st.done = true;
+        break;
       }
 
-      st.viewRootIdx[vi] = rIdx;
-      if (rIdx >= maxRootIdx) {
-        st.viewPos++;
+      const tier = TIERS[st.tierIdx];
+      const preLen = tier.preLen;
+      const minD1 = tier.minD1;
+      const maxD1 = tier.maxD1;
+      if (minD1 + preLen >= st.bestLen) {
+        st.tierIdx++;
+        st.bucketIdx = 0;
+        st.subRootIdx = 0;
+        continue;
+      }
+
+      this.curPreLen = preLen;
+      const maxBuckets = preLen === 0 ? 6 : preLen === 1 ? 48 : preLen === 2 ? 108 : 6 * 18 * 18;
+
+      if (preLen <= 1 && minD1 < maxD1) {
+        for (let d1 = minD1; d1 <= maxD1; d1++) {
+          if (st.done || d1 + preLen >= st.bestLen) break;
+          if (preLen === 0) {
+            for (let bIdx = 0; bIdx < 6; bIdx++) {
+              const b = st.bases[bIdx];
+              this.curSym = b.sym;
+              this.curInverse = b.inverse;
+              st.subRootIdx = 0;
+              this.runViewWithSubCursor(st, b.cubie, d1, addNodes);
+            }
+          } else {
+            for (let bIdx = 0; bIdx < 48; bIdx++) {
+              const pIdx = (bIdx / 6) | 0;
+              const baseIdx = bIdx - pIdx * 6;
+              const b = st.bases[baseIdx];
+              const pMove = NON_G1_MOVES[pIdx];
+              this.curSym = b.sym;
+              this.curInverse = b.inverse;
+              this.preMoves[0] = pMove;
+              mulLeftFast(MOVE_CUBIES[pMove], b.cubie, this.cubieBufs[0]);
+              st.subRootIdx = 0;
+              this.runViewWithSubCursor(st, this.cubieBufs[0], d1, addNodes);
+            }
+          }
+        }
+        st.tierIdx++;
+        st.bucketIdx = 0;
+        st.subRootIdx = 0;
+        continue;
+      }
+
+      while (st.bucketIdx < maxBuckets) {
+        if (st.done || (st.spentNodes >= this.sliceLimit && st.bestMoves !== null)) break;
+        if (minD1 + preLen >= st.bestLen) { st.bucketIdx = maxBuckets; break; }
+
+        const bIdx = st.bucketIdx;
+        if (preLen === 0) {
+          const b = st.bases[bIdx];
+          this.curSym = b.sym;
+          this.curInverse = b.inverse;
+          const finished = this.runViewWithSubCursor(st, b.cubie, minD1, addNodes);
+          if (!finished) break;
+          st.subRootIdx = 0;
+        } else if (preLen === 1) {
+          const pIdx = (bIdx / 6) | 0;
+          const baseIdx = bIdx - pIdx * 6;
+          const b = st.bases[baseIdx];
+          const pMove = NON_G1_MOVES[pIdx];
+          this.curSym = b.sym;
+          this.curInverse = b.inverse;
+          this.preMoves[0] = pMove;
+          mulLeftFast(MOVE_CUBIES[pMove], b.cubie, this.cubieBufs[0]);
+          const finished = this.runViewWithSubCursor(st, this.cubieBufs[0], minD1, addNodes);
+          if (!finished) break;
+          st.subRootIdx = 0;
+        } else if (preLen === 2) {
+          const baseIdx = bIdx % 6;
+          const pOuter = (bIdx / 6) | 0;
+          const b = st.bases[baseIdx];
+          this.curSym = b.sym;
+          this.curInverse = b.inverse;
+          this.preMoves[1] = pOuter;
+          mulLeftFast(MOVE_CUBIES[pOuter], b.cubie, this.cubieBufs[1]);
+          this.enumInnerPre(0, (pOuter / 3) | 0, this.cubieBufs[1], minD1, maxD1);
+          if (st.spentNodes >= this.sliceLimit && st.bestMoves !== null && !st.done) {
+            st.bucketIdx++;
+            break;
+          }
+        } else {
+          // 6 方向均等インターリーブ (baseIdx = bIdx % 6)
+          const baseIdx = bIdx % 6;
+          const rem = (bIdx / 6) | 0;
+          const pOut1 = rem % 18;
+          const pOut2 = (rem / 18) | 0;
+          const fOut1 = (pOut1 / 3) | 0;
+          const fOut2 = (pOut2 / 3) | 0;
+          if (!canFollowFace(fOut2, fOut1)) {
+            st.bucketIdx++;
+            continue;
+          }
+          const b = st.bases[baseIdx];
+          this.curSym = b.sym;
+          this.curInverse = b.inverse;
+          this.preMoves[preLen - 1] = pOut1;
+          this.preMoves[preLen - 2] = pOut2;
+          mulLeftFast(MOVE_CUBIES[pOut1], b.cubie, this.cubieBufs[preLen - 1]);
+          mulLeftFast(MOVE_CUBIES[pOut2], this.cubieBufs[preLen - 1], this.cubieBufs[preLen - 2]);
+          if (preLen === 4) st.spentNodes += 25;
+          else if (preLen === 5) st.spentNodes += 320;
+          this.enumInnerPre(preLen - 3, fOut2, this.cubieBufs[preLen - 2], minD1, maxD1);
+          if (st.spentNodes >= this.sliceLimit && st.bestMoves !== null && !st.done) {
+            st.bucketIdx++;
+            break;
+          }
+        }
+        st.bucketIdx++;
+      }
+
+      if (st.bucketIdx >= maxBuckets) {
+        st.tierIdx++;
+        st.bucketIdx = 0;
+        st.subRootIdx = 0;
       }
     }
   }
@@ -1906,7 +2155,7 @@ function main(): void {
   const ids = readdirSync(inputDir).sort();
   const states: CubeSearchState[] = ids.map((id) => {
     const facelets = readFileSync(join(inputDir, id, 'cube.txt'), 'utf8');
-    return createCubeSearchState(id, parseFaceletString(facelets), tables);
+    return createCubeSearchState(id, parseFaceletString(facelets));
   });
 
   // 1. 初期フェーズ: すべてのキューブに均等初期予算を割り当てて確実な解を確保
